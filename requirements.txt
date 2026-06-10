@@ -1,0 +1,11 @@
+# Dependencias combinadas de todos los componentes Python del pipeline.
+# Se instalan en una única imagen Docker compartida (ver Dockerfile).
+confluent-kafka>=2.4.0
+requests>=2.31.0
+python-dotenv>=1.0.0
+boto3>=1.34.0
+duckdb>=1.0.0
+pymongo>=4.6.0
+pandas>=2.0.0
+streamlit>=1.33.0
+plotly>=5.20.0

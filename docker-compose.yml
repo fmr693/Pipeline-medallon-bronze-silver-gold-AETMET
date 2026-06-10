@@ -1,0 +1,266 @@
+# ============================================
+# PROYECTO MEDALLÓN AEMET - Infraestructura
+# ============================================
+
+# Plantilla común para los componentes Python (misma imagen, distinto command).
+# Los hosts se inyectan con nombres de servicio Docker (kafka/minio/mongodb),
+# sobreescribiendo los defaults 'localhost' que usan los scripts en local.
+x-app-base: &app-base
+  image: aemet-app:latest
+  build:
+    context: .
+    dockerfile: Dockerfile
+  env_file: .env
+  environment:
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    MINIO_ENDPOINT: minio:9000
+    MONGO_HOST: mongodb
+  networks:
+    - aemet-network
+  restart: unless-stopped
+
+services:
+  # ==========================================
+  # ZOOKEEPER - Coordinador de Kafka
+  # ==========================================
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: aemet-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    ports:
+      - "${ZOOKEEPER_PORT:-2181}:2181"
+    networks:
+      - aemet-network
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "2181"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-log:/var/lib/zookeeper/log
+
+  # ==========================================
+  # KAFKA BROKER - El transportador de mensajes
+  # ==========================================
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: aemet-kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # Listeners: interno (kafka:9092) y externo (localhost:29092)
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,EXTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      # Auto-crea el topic weather-raw al iniciar
+      KAFKA_CREATE_TOPICS: "${KAFKA_TOPIC:-weather-raw}:1:1"
+    ports:
+      - "${KAFKA_PORT:-29092}:29092"
+    networks:
+      - aemet-network
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+
+  # ==========================================
+  # KAFKA UI - Interfaz visual para Kafka
+  # ==========================================
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: aemet-kafka-ui
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: aemet-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      DYNAMIC_CONFIG_ENABLED: "true"
+    ports:
+      - "${KAFKA_UI_PORT:-8080}:8080"
+    networks:
+      - aemet-network
+
+  # ==========================================
+  # MINIO - Data Lake (clon de AWS S3)
+  # ==========================================
+  minio:
+    image: minio/minio:latest
+    container_name: aemet-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-admin123}
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"       # API S3
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"   # Consola web
+    networks:
+      - aemet-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - minio-data:/data
+
+  # ==========================================
+  # MINIO INIT - Crea los buckets bronze/silver/gold
+  # ==========================================
+  minio-init:
+    image: minio/mc:latest
+    container_name: aemet-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 ${MINIO_ROOT_USER:-admin} ${MINIO_ROOT_PASSWORD:-admin123};
+      mc mb --ignore-existing local/bronze;
+      mc mb --ignore-existing local/silver;
+      mc mb --ignore-existing local/gold;
+      echo '✅ Buckets creados: bronze, silver, gold';
+      exit 0;
+      "
+    networks:
+      - aemet-network
+
+  # ==========================================
+  # MONGODB - Base de datos de consulta rápida
+  # ==========================================
+  mongodb:
+    image: mongo:7.0
+    container_name: aemet-mongodb
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USER:-admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-admin123}
+      MONGO_INITDB_DATABASE: ${MONGO_DATABASE:-aemet}
+    ports:
+      - "${MONGO_PORT:-27017}:27017"
+    networks:
+      - aemet-network
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - mongo-data:/data/db
+      - ./init-scripts/mongo-init.js:/docker-entrypoint-initdb.d/init.js:ro
+
+  # ==========================================
+  # MONGO EXPRESS - Interfaz web para MongoDB
+  # ==========================================
+  mongo-express:
+    image: mongo-express:latest
+    container_name: aemet-mongo-express
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    environment:
+      ME_CONFIG_MONGODB_ADMINUSERNAME: ${MONGO_ROOT_USER:-admin}
+      ME_CONFIG_MONGODB_ADMINPASSWORD: ${MONGO_ROOT_PASSWORD:-admin123}
+      ME_CONFIG_MONGODB_URL: mongodb://${MONGO_ROOT_USER:-admin}:${MONGO_ROOT_PASSWORD:-admin123}@mongodb:27017/
+      ME_CONFIG_BASICAUTH_USERNAME: admin
+      ME_CONFIG_BASICAUTH_PASSWORD: admin123
+    ports:
+      - "${MONGO_EXPRESS_PORT:-8081}:8081"
+    networks:
+      - aemet-network
+
+  # ==========================================
+  # PRODUCER - AEMET → Kafka (ingesta continua)
+  # ==========================================
+  producer:
+    <<: *app-base
+    container_name: aemet-producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+    command: python producer/aemet_producer.py
+
+  # ==========================================
+  # CONSUMER BRONZE - Kafka → MinIO (crudo, continuo)
+  # ==========================================
+  bronze-consumer:
+    <<: *app-base
+    container_name: aemet-bronze-consumer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    command: python consumer/bronze_consumer.py
+
+  # ==========================================
+  # SCHEDULER - refresca Silver→Gold cada N segundos (batch)
+  # Construye la tabla de estaciones una vez y luego repite el ciclo.
+  # ==========================================
+  scheduler:
+    <<: *app-base
+    container_name: aemet-scheduler
+    depends_on:
+      minio:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    command:
+      - /bin/sh
+      - -c
+      - >
+        python silver/build_stations.py || echo '⚠️ build_stations falló (rate limit?), se continúa';
+        while true; do
+          echo '🔄 Ciclo Silver→Gold';
+          python silver/silver_processor.py;
+          python gold/gold_aggregator.py;
+          echo "⏳ Esperando ${REFRESH_SECONDS:-300}s...";
+          sleep ${REFRESH_SECONDS:-300};
+        done
+
+  # ==========================================
+  # DASHBOARD - Streamlit (capa de consumo)
+  # ==========================================
+  dashboard:
+    <<: *app-base
+    container_name: aemet-dashboard
+    depends_on:
+      minio:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+    command: >
+      python -m streamlit run dashboard/app.py
+      --server.address=0.0.0.0 --server.port=8501 --server.headless=true
+    ports:
+      - "${DASHBOARD_PORT:-8501}:8501"
+
+# ============================================
+# VOLÚMENES - Persistencia de datos
+# ============================================
+volumes:
+  zookeeper-data:
+  zookeeper-log:
+  kafka-data:
+  minio-data:
+  mongo-data:
+
+# ============================================
+# RED - Todos los servicios se ven entre sí
+# ============================================
+networks:
+  aemet-network:
+    driver: bridge
+    name: aemet-network

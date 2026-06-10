@@ -1,0 +1,24 @@
+# Secretos y entornos
+.env
+venv/
+.venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Datos persistentes y artefactos
+data/
+*.parquet
+*.jsonl
+
+# Git / editor / SO
+.git/
+.gitignore
+.vscode/
+Thumbs.db
+.DS_Store
+
+# Documentación que no necesita la imagen
+*.md
