@@ -58,6 +58,10 @@ SILVER_BUCKET = os.getenv("SILVER_BUCKET", "silver")
 STATIONS_KEY = "reference/stations.parquet"
 STATIONS_S3_URI = f"s3://{SILVER_BUCKET}/{STATIONS_KEY}"
 
+# Si la tabla ya existe, por defecto se omite la descarga (idempotencia + ahorro de
+# llamadas a AEMET). Poner REBUILD_STATIONS=1 para forzar su reconstrucción.
+FORCE_REBUILD = os.getenv("REBUILD_STATIONS", "").lower() in ("1", "true", "yes")
+
 
 # ============================================
 # VALIDACIONES
@@ -135,6 +139,19 @@ def configurar_s3(con: duckdb.DuckDBPyConnection) -> None:
     con.execute("SET s3_region='us-east-1';")
 
 
+def tabla_ya_existe() -> bool:
+    """True si stations.parquet ya está en MinIO y es legible."""
+    con = duckdb.connect()
+    try:
+        configurar_s3(con)
+        con.execute(f"SELECT 1 FROM read_parquet('{STATIONS_S3_URI}') LIMIT 1")
+        return True
+    except Exception:
+        return False
+    finally:
+        con.close()
+
+
 def construir_y_guardar(estaciones: list[dict]) -> None:
     """Limpia el inventario y lo guarda como Parquet en MinIO."""
     # Volcamos el JSON crudo a un fichero temporal para que DuckDB lo lea
@@ -201,6 +218,13 @@ def main():
     log.info("🏗️  CONSTRUCCIÓN DE TABLA MAESTRA DE ESTACIONES")
     log.info(f"   Destino: {STATIONS_S3_URI}")
     log.info("=" * 50)
+
+    # Auto-recuperación: si ya existe, no la reconstruimos (salvo REBUILD_STATIONS=1).
+    # Esto permite llamar a este script en cada ciclo del scheduler de forma barata:
+    # si un 429 de AEMET impidió crearla al arranque, el siguiente ciclo lo reintenta.
+    if not FORCE_REBUILD and tabla_ya_existe():
+        log.info("✅ La tabla ya existe; se omite la descarga (REBUILD_STATIONS=1 para forzar).")
+        return
 
     estaciones = descargar_inventario()
     construir_y_guardar(estaciones)

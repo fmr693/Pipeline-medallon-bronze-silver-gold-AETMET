@@ -64,6 +64,43 @@ Todo el proyecto está **dockerizado**: se levanta con un único comando.
 > almacenamiento. El dato fluye **siempre hacia adelante**: una vez en Bronze, las
 > transformaciones Bronze→Silver→Gold ocurren dentro de MinIO sin volver a Kafka.
 
+<details>
+<summary>📐 Diagrama de flujo (Mermaid — renderiza en GitHub)</summary>
+
+```mermaid
+flowchart TD
+    AEMET["🌍 AEMET OpenData API<br/>~9.400 estaciones · cada 5 min"]
+    PROD["📤 Producer<br/>aemet_producer.py"]
+    KAFKA["🚇 Kafka<br/>topic: weather-raw<br/>(capa de INGESTA)"]
+    CONS["📥 Bronze Consumer<br/>bronze_consumer.py<br/>at-least-once"]
+
+    subgraph LAKE["🗄️ Data Lake (MinIO / S3)"]
+        BRONZE["🥉 BRONZE<br/>JSONL crudo<br/>date=/hour="]
+        SILVER["🥈 SILVER<br/>Parquet limpio+enriquecido<br/>obs_date="]
+        GOLD["🥇 GOLD<br/>Parquet agregado<br/>4 métricas"]
+    end
+
+    MONGO[("🍃 MongoDB<br/>weather_observations<br/>weather_gold")]
+    DASH["🌦️ Dashboard Streamlit<br/>:8501"]
+
+    AEMET --> PROD --> KAFKA --> CONS --> BRONZE
+    BRONZE -->|"DuckDB: limpia · dedup · JOIN provincia"| SILVER
+    SILVER -->|"DuckDB: GROUP BY · rankings"| GOLD
+    SILVER -.->|upsert| MONGO
+    GOLD -.->|upsert| MONGO
+    GOLD --> DASH
+    MONGO --> DASH
+
+    classDef bronze fill:#cd7f32,color:#fff,stroke:#8b5a2b
+    classDef silver fill:#9fa8b0,color:#000,stroke:#6b7280
+    classDef gold fill:#d4af37,color:#000,stroke:#a67c00
+    class BRONZE bronze
+    class SILVER silver
+    class GOLD gold
+```
+
+</details>
+
 ---
 
 ## 🥉🥈🥇 Las capas Medallón
@@ -191,6 +228,21 @@ docker compose down -v       # para y BORRA también los datos
 
 > ⚠️ El archivo `.env` contiene secretos y **no se sube al repositorio** (está en
 > `.gitignore`). Usa `.env.example` como plantilla.
+
+---
+
+## 🎓 Material de defensa
+
+En [`docs/`](docs/) están los materiales para la presentación en clase:
+
+- [`docs/DEFENSA.md`](docs/DEFENSA.md) — diapositivas (formato **Marp**, exportables a PDF/PPTX).
+- [`docs/GUION.md`](docs/GUION.md) — guion slide a slide + **banco de preguntas** del tribunal.
+
+Exportar las diapositivas a PDF:
+```bash
+npx @marp-team/marp-cli docs/DEFENSA.md --pdf
+# o instalar la extensión "Marp for VS Code" → "Export slide deck"
+```
 
 ---
 

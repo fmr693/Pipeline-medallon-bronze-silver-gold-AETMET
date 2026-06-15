@@ -207,7 +207,9 @@ services:
 
   # ==========================================
   # SCHEDULER - refresca Silver→Gold cada N segundos (batch)
-  # Construye la tabla de estaciones una vez y luego repite el ciclo.
+  # En cada ciclo asegura la tabla de estaciones (build_stations se omite solo si
+  # ya existe), de modo que un 429 de AEMET al arranque NO deja el pipeline atascado:
+  # el siguiente ciclo la reintenta. Cada paso lleva guarda para no romper el bucle.
   # ==========================================
   scheduler:
     <<: *app-base
@@ -221,11 +223,11 @@ services:
       - /bin/sh
       - -c
       - >
-        python silver/build_stations.py || echo '⚠️ build_stations falló (rate limit?), se continúa';
         while true; do
           echo '🔄 Ciclo Silver→Gold';
-          python silver/silver_processor.py;
-          python gold/gold_aggregator.py;
+          python silver/build_stations.py   || echo '⚠️ build_stations falló (rate limit?), se reintenta el próximo ciclo';
+          python silver/silver_processor.py || echo '⚠️ silver falló (¿aún sin estaciones?), se reintenta el próximo ciclo';
+          python gold/gold_aggregator.py    || echo '⚠️ gold falló, se reintenta el próximo ciclo';
           echo "⏳ Esperando ${REFRESH_SECONDS:-300}s...";
           sleep ${REFRESH_SECONDS:-300};
         done
